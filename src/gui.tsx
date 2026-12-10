@@ -85,6 +85,19 @@ export default Plugin.define({
       }
     }
 
+    // Runtime takeover switch. It is persisted by the server (storage key
+    // "switch"), so it survives restarts and applies on dormant instances too.
+    async function toggleHandover(): Promise<void> {
+      const current = status()
+      if (!current) return
+      try {
+        await client.setEnabled({ enabled: !current.handoverEnabled })
+      } catch {
+        // Keep the old state; refresh below shows the truth.
+      }
+      await refresh()
+    }
+
     let unsubscribe: (() => void) | undefined
     try {
       unsubscribe = client.events.on("updated", (event: { data?: unknown }) => {
@@ -164,6 +177,38 @@ export default Plugin.define({
           <div style={{ "margin-top": "8px", color: "#9ca3af", "font-size": "12px" }}>
             {status()?.reason ?? "正在读取状态…"}
           </div>
+
+          {/* ---------------------------------------------------------- 开关 */}
+          <div
+            style={{
+              "margin-top": "10px",
+              display: "flex",
+              "justify-content": "space-between",
+              "align-items": "center",
+              gap: "8px",
+            }}
+          >
+            <span>接管开关</span>
+            <button
+              onClick={() => void toggleHandover()}
+              style={{
+                "font-size": "12px",
+                padding: "3px 10px",
+                "border-radius": "999px",
+                border: "1px solid rgba(127,127,127,.3)",
+                background: status()?.handoverEnabled ? "rgba(34,197,94,.16)" : "rgba(127,127,127,.14)",
+                color: status()?.handoverEnabled ? "#22c55e" : "#9ca3af",
+                cursor: "pointer",
+              }}
+            >
+              {status() ? (status()!.handoverEnabled ? "已开启 · 点击关闭" : "已关闭 · 点击开启") : "—"}
+            </button>
+          </div>
+          {status() && !status()!.handoverEnabled ? (
+            <div style={{ color: "#9ca3af", "font-size": "12px", "margin-top": "4px" }}>
+              已关闭：不切换、不驱动任何会话。已接管的会话会立即切回原模型。
+            </div>
+          ) : null}
 
           {/* ---------------------------------------------------------- 时间 */}
           <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
@@ -308,6 +353,13 @@ export default Plugin.define({
           tone: current.offPeak ? "success" : "warning",
         })
         rows.push({
+          id: "switch",
+          label: current.handoverEnabled ? "接管：开" : "接管：关（不干预会话）",
+          detail: current.handoverEnabled ? "点击关闭接管" : "点击开启接管",
+          tone: current.handoverEnabled ? "success" : "warning",
+          run: () => void toggleHandover(),
+        })
+        rows.push({
           id: "balance",
           label: `DeepSeek 余额 ${balanceText(current)}`,
           detail: warn ? `低于预警线 ${current.balanceWarnCny} 元` : "点击查看详情",
@@ -345,10 +397,14 @@ export default Plugin.define({
           run: () => openPanelFor(input.session),
         })
 
-        const label = handover
-          ? `⇄ 接管中 ${current.sessions.length}`
-          : `🌙 ${current.offPeak ? "闲时" : "峰时"} ${balanceText(current)}`
-        const title = handover
+        const label = !current.handoverEnabled
+          ? "🌙 接管已关"
+          : handover
+            ? `⇄ 接管中 ${current.sessions.length}`
+            : `🌙 ${current.offPeak ? "闲时" : "峰时"} ${balanceText(current)}`
+        const title = !current.handoverEnabled
+          ? "已关闭接管：不切换、不驱动任何会话。点击可重新开启。"
+          : handover
           ? `MiniMax 额度不足，${current.sessions.length} 个会话已切到 ${current.targetModel} 继续执行（DeepSeek 闲时半价）。${
               current.offPeak ? "闲时结束或 MiniMax 恢复时自动交还。" : ""
             }`

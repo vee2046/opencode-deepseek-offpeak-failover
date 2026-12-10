@@ -27,6 +27,8 @@ import { DeepSeekRpc, type FailoverSession, type FailoverStatus } from "./rpc"
 
 const LOG_FILE = join(DATA_DIR, "deepseek-failover.log")
 const STORAGE_KEY = "state"
+/** Runtime takeover switch, written by the GUI/RPC and by the commands. */
+const SWITCH_KEY = "switch"
 const LEASE_MS = 90_000
 const LEASE_VERSION = 1
 const CONFIG_CANDIDATES = [
@@ -102,6 +104,9 @@ type State = {
   sessions: SessionEntry[]
   enteredAt?: number
   manualDisabled?: boolean
+  /** Runtime takeover switch. Undefined means "never set" and falls back to !manualDisabled. */
+  handoverEnabled?: boolean
+  switchAppliedAt?: number
   lastError?: string
   lastBalance?: BalanceInfo
   lastOffPeak?: OffPeakInfo
@@ -189,6 +194,32 @@ export default Plugin.define({
       } catch (error) {
         log(`persist failed: ${error instanceof Error ? error.message : String(error)}`)
       }
+    }
+
+    // The switch lives in its own key so a standby instance (or a command served
+    // by one) can flip it without racing the owner's whole state write. The owner
+    // picks it up on its next tick.
+    async function readSwitch(): Promise<{ handoverEnabled: boolean; at: number } | undefined> {
+      try {
+        return (await ctx.storage.get(SWITCH_KEY)) as { handoverEnabled: boolean; at: number } | undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    async function writeSwitch(enabled: boolean): Promise<void> {
+      try {
+        await ctx.storage.set(SWITCH_KEY, { handoverEnabled: enabled, at: Date.now() })
+      } catch (error) {
+        log(`switch write failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    async function resolvedSwitch(): Promise<boolean> {
+      const stored = await readSwitch()
+      if (stored && typeof stored.handoverEnabled === "boolean") return stored.handoverEnabled
+      if (typeof state.handoverEnabled === "boolean") return state.handoverEnabled
+      return state.manualDisabled !== true
     }
 
     async function sleep(ms: number): Promise<void> {
@@ -400,7 +431,23 @@ export default Plugin.define({
       }
     }
 
-    async function drain(reason: string): Promise<void> {
+    // 立即停止一个正在跑的会话（关闭接管时用）。只中断、不修改状态。
+    async function stopSession(sessionID: string): Promise<void> {
+      try {
+        const info = await sessionInfo(sessionID)
+        if (!busy(info)) return
+        if (options.dryRun) {
+          log(`dryRun: would interrupt ${sessionID}`)
+          return
+        }
+        await ctx.session.interrupt({ sessionID } as never)
+        log(`interrupted ${sessionID} (handover disabled)`)
+      } catch (error) {
+        log(`interrupt ${sessionID} failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    async function drain(reason: string, opts: { interrupt?: boolean } = {}): Promise<void> {
       if (state.sessions.length === 0) {
         state.mode = "idle"
         return
@@ -410,7 +457,10 @@ export default Plugin.define({
       for (const entry of entries) {
         const info = await sessionInfo(entry.sessionID)
         const current = modelString(info?.model)
-        if (current !== targetString) {
+        const onTarget = current === targetString
+        // 关闭接管时先停掉在跑的会话，否则它会继续在 DeepSeek 上把这一轮跑完。
+        if (opts.interrupt && onTarget) await stopSession(entry.sessionID)
+        if (!onTarget) {
           log(`drain ${entry.sessionID}: model is ${current ?? "unknown"}, left as is`)
           continue
         }
@@ -547,6 +597,17 @@ export default Plugin.define({
       if (!(await ensureOwner())) return
 
       const now = Date.now()
+
+      const switchState = await readSwitch()
+      if (switchState && typeof switchState.handoverEnabled === "boolean" && switchState.at > (state.switchAppliedAt ?? 0)) {
+        if (state.handoverEnabled !== switchState.handoverEnabled) {
+          log(`handover switch -> ${switchState.handoverEnabled ? "on" : "off"}`)
+        }
+        state.handoverEnabled = switchState.handoverEnabled
+        state.switchAppliedAt = switchState.at
+      }
+      if (typeof state.handoverEnabled !== "boolean") state.handoverEnabled = state.manualDisabled !== true
+
       const off = computeOffPeak(now, { peakWindows: options.peakWindows, holidayDates: options.holidayDates })
       state.lastOffPeak = off
 
@@ -570,10 +631,10 @@ export default Plugin.define({
         await drain("插件已禁用")
         state.mode = "disabled"
         state.reason = "已禁用"
-      } else if (state.manualDisabled) {
-        await drain("已手动关闭接管")
+      } else if (state.handoverEnabled === false) {
+        await drain("已关闭接管", { interrupt: true })
         state.mode = "idle"
-        state.reason = "已手动关闭接管（/deepseek-on 恢复）"
+        state.reason = "已关闭接管，不干预会话（面板开关或 /deepseek-on 恢复）"
       } else if (!view.paused) {
         await drain(
           view.fresh ? "MiniMax 额度已恢复，交还 watchdog" : "watchdog 状态文件不可用，保持原状",
@@ -636,9 +697,17 @@ export default Plugin.define({
         })
       }
       const balance = view.lastBalance
+      const persistedSwitch = await readSwitch()
+      const handoverEnabled =
+        typeof persistedSwitch?.handoverEnabled === "boolean"
+          ? persistedSwitch.handoverEnabled
+          : typeof view.handoverEnabled === "boolean"
+            ? view.handoverEnabled
+            : view.manualDisabled !== true
       return {
         mode: view.mode,
         reason: view.reason,
+        handoverEnabled,
         offPeak: off.offPeak,
         offPeakReason: off.reason,
         localTime: off.localTime,
@@ -672,6 +741,7 @@ export default Plugin.define({
       const status = await buildStatus()
       const lines: string[] = []
       lines.push(`DeepSeek 闲时接管：${status.mode} — ${status.reason}`)
+      lines.push(`接管开关：${status.handoverEnabled ? "开" : "关（不干预会话）"}`)
       lines.push(`当前时间 ${status.localTime}，${status.offPeak ? "闲时（半价）" : "峰时"},下一次切换 ${formatWhen(status.nextChangeAt)}`)
       if (status.mode === "handover") {
         lines.push(`接管模型：${status.targetModel}，会话 ${status.sessions.length} 个`)
@@ -695,6 +765,12 @@ export default Plugin.define({
       try {
         const registration = await ctx.rpc.register(DeepSeekRpc, {
           status: async () => buildStatus(),
+          setEnabled: async (input) => {
+            const enabled = Boolean((input as { enabled?: unknown }).enabled)
+            await writeSwitch(enabled)
+            log(`handover switch set to ${enabled ? "on" : "off"} via rpc`)
+            return { enabled }
+          },
         })
         return registration
       } catch (error) {
@@ -734,6 +810,9 @@ export default Plugin.define({
           description: "deepseek-failover: stop taking over until /deepseek-on",
           execute: async ({ sessionID }) => {
             state.manualDisabled = true
+            state.handoverEnabled = false
+            state.switchAppliedAt = Date.now()
+            await writeSwitch(false)
             await persist()
             log("manual disable requested")
             try {
@@ -746,6 +825,9 @@ export default Plugin.define({
           description: "deepseek-failover: allow off-peak takeover again",
           execute: async ({ sessionID }) => {
             state.manualDisabled = false
+            state.handoverEnabled = true
+            state.switchAppliedAt = Date.now()
+            await writeSwitch(true)
             await persist()
             log("manual enable requested")
             try {
