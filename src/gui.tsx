@@ -42,6 +42,15 @@ function balanceText(status: FailoverStatus): string {
   return `¥${status.balance.cny.toFixed(2)}`
 }
 
+/** Today's spend, read from OpenCode's own cost ledger. */
+function usageText(status: FailoverStatus): string | null {
+  const usage = status.todayUsage
+  if (!usage) return null
+  if (!usage.ok) return "读取失败"
+  const usd = usage.costUsd < 0.1 ? usage.costUsd.toFixed(4) : usage.costUsd.toFixed(2)
+  return `$${usd} · ¥${usage.costCny.toFixed(2)}`
+}
+
 function modeLabel(mode: FailoverStatus["mode"]): string {
   switch (mode) {
     case "handover":
@@ -258,6 +267,33 @@ export default Plugin.define({
             </div>
           </div>
 
+          {/* ------------------------------------------------------ 今日用量 */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>今日 DeepSeek 用量</span>
+              <span style={{ color: "#38bdf8", "font-weight": 600 }}>
+                {status() ? usageText(status()!) ?? "—" : "—"}
+              </span>
+            </div>
+            {status()?.todayUsage ? (
+              <div style={{ color: "#9ca3af", "font-size": "12px", "margin-top": "4px" }}>
+                {status()!.todayUsage!.messages} 次调用 · 输入 {status()!.todayUsage!.inputTokens} / 输出{" "}
+                {status()!.todayUsage!.outputTokens} tokens
+                {status()!.todayUsage!.cacheReadTokens
+                  ? `（缓存命中 ${status()!.todayUsage!.cacheReadTokens}）`
+                  : ""}
+              </div>
+            ) : null}
+            {status()?.todayUsage && !status()!.todayUsage!.ok ? (
+              <div style={{ color: "#ef4444", "font-size": "12px", "margin-top": "4px" }}>
+                用量读取失败：{status()!.todayUsage!.error ?? "未知原因"}
+              </div>
+            ) : null}
+            <div style={{ color: "#9ca3af", "font-size": "12px" }}>
+              来自 OpenCode 成本记账 · 汇率 1 USD ≈ ¥{status()?.todayUsage?.usdToCny ?? "—"} · 每 2 分钟刷新
+            </div>
+          </div>
+
           {/* ---------------------------------------------------------- MiniMax */}
           <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
             <div style={{ display: "flex", "justify-content": "space-between" }}>
@@ -365,6 +401,15 @@ export default Plugin.define({
           detail: warn ? `低于预警线 ${current.balanceWarnCny} 元` : "点击查看详情",
           tone: warn ? "warning" : "success",
         })
+        const usage = usageText(current)
+        if (usage) {
+          rows.push({
+            id: "usage",
+            label: `今日用量 ${usage}`,
+            detail: `${current.todayUsage?.messages ?? 0} 次调用`,
+            tone: "success",
+          })
+        }
         if (current.watchdog.paused) {
           rows.push({
             id: "minimax",

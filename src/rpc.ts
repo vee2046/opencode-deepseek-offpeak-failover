@@ -44,6 +44,36 @@ const statusSchema = {
       required: ["cny", "currency", "warn", "ok", "at", "error"],
       additionalProperties: false,
     },
+    todayUsage: {
+      type: ["object", "null"],
+      properties: {
+        date: { type: "string" },
+        costUsd: { type: "number" },
+        costCny: { type: "number" },
+        messages: { type: "number" },
+        inputTokens: { type: "number" },
+        outputTokens: { type: "number" },
+        cacheReadTokens: { type: "number" },
+        usdToCny: { type: "number" },
+        ok: { type: "boolean" },
+        at: { type: "number" },
+        error: { type: ["string", "null"] },
+      },
+      required: [
+        "date",
+        "costUsd",
+        "costCny",
+        "messages",
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "usdToCny",
+        "ok",
+        "at",
+        "error",
+      ],
+      additionalProperties: false,
+    },
     sessions: {
       type: "array",
       items: {
@@ -86,6 +116,7 @@ const statusSchema = {
     "nextChangeAt",
     "watchdog",
     "balance",
+    "todayUsage",
     "sessions",
     "companion",
     "targetModel",
@@ -155,6 +186,20 @@ export type FailoverStatus = {
     at: number
     error: string | null
   }
+  /** Today's DeepSeek spend recorded by OpenCode (USD) plus a CNY estimate. */
+  todayUsage: {
+    date: string
+    costUsd: number
+    costCny: number
+    messages: number
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    usdToCny: number
+    ok: boolean
+    at: number
+    error: string | null
+  } | null
   sessions: FailoverSession[]
   companion: { enabled: boolean; installed: boolean; note: string | null }
   targetModel: string

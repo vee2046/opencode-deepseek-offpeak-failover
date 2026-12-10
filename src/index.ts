@@ -14,6 +14,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { computeOffPeak, formatWhen, isPeakAt, localParts, nextTransitionAt, type OffPeakInfo, type PeakWindow } from "./offpeak"
 import { fetchBalance, type BalanceInfo } from "./balance"
+import { readDeepSeekUsage, localDateKey, type DeepSeekUsage } from "./usage"
 import {
   DATA_DIR,
   HANDOVER_FILE,
@@ -61,6 +62,12 @@ export type FailoverOptions = {
   balancePollMs?: number
   /** 余额低于该值（元）时在界面提醒；只提醒，不阻止接管 */
   balanceWarnCny?: number
+  /** 当日用量刷新间隔（毫秒） */
+  usagePollMs?: number
+  /** 美元兑人民币汇率，仅用于把 OpenCode 记录的美元成本换算成元展示 */
+  usdToCny?: number
+  /** OpenCode 数据库路径，默认 <数据目录>/opencode.db */
+  usageDbFile?: string
   /** 接管后向被停会话发送的继续提示 */
   resumeText?: string
   /** watchdog 状态文件超过该时长未更新则视为不可用（毫秒） */
@@ -109,6 +116,7 @@ type State = {
   switchAppliedAt?: number
   lastError?: string
   lastBalance?: BalanceInfo
+  lastUsage?: DeepSeekUsage
   lastOffPeak?: OffPeakInfo
   lastWatchdog?: { paused: boolean; pauseCause: string | null; pausedWindow: string | null; fresh: boolean; ageMs: number | null }
   companion?: { enabled: boolean; installed: boolean; note: string | null }
@@ -146,6 +154,9 @@ export default Plugin.define({
       pollMs: 20_000,
       balancePollMs: 10 * 60_000,
       balanceWarnCny: 10,
+      usagePollMs: 2 * 60_000,
+      usdToCny: 7.2,
+      usageDbFile: join(DATA_DIR, "opencode.db"),
       resumeText:
         "MiniMax 额度已用完，已由 DeepSeek 闲时接管。请从中断处继续完成刚才被暂停的任务，不要重复已完成的改动。",
       watchdogStaleMs: 5 * 60_000,
@@ -624,6 +635,19 @@ export default Plugin.define({
         state.lastBalance = await refreshBalance()
       }
 
+      // Today's spend comes from OpenCode's own cost ledger, so it survives a
+      // restart and is accurate per model. A stale day boundary resets it.
+      if (
+        !state.lastUsage ||
+        state.lastUsage.date !== localDateKey(now) ||
+        now - state.lastUsage.at > options.usagePollMs
+      ) {
+        state.lastUsage = await readDeepSeekUsage(options.usageDbFile, {
+          providerID: options.integrationID,
+          now,
+        })
+      }
+
       const companion = await detectCompanion()
       state.companion = companion
 
@@ -727,6 +751,23 @@ export default Plugin.define({
           at: balance?.at ?? 0,
           error: balance?.error ?? null,
         },
+        todayUsage: (() => {
+          const usage = view.lastUsage
+          if (!usage) return null
+          return {
+            date: usage.date,
+            costUsd: usage.costUsd,
+            costCny: usage.costUsd * options.usdToCny,
+            messages: usage.messages,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            cacheReadTokens: usage.cacheReadTokens,
+            usdToCny: options.usdToCny,
+            ok: usage.ok,
+            at: usage.at,
+            error: usage.error ?? null,
+          }
+        })(),
         sessions,
         companion: view.companion ?? { enabled: false, installed: false, note: null },
         targetModel: targetString,
