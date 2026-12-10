@@ -1,0 +1,369 @@
+/**
+ * Desktop GUI part of the DeepSeek off-peak failover plugin.
+ *
+ * Adds:
+ * - a composer pill showing the DeepSeek peak/off-peak state, the takeover
+ *   state and the DeepSeek balance,
+ * - a side panel tab with the full picture (handover sessions included),
+ * - palette commands to open the panel.
+ *
+ * Every dynamic value is read inside the JSX so Solid's reactivity keeps the
+ * panel live; nothing is captured in a plain variable at the top of a component.
+ */
+import { createSignal, onCleanup } from "solid-js"
+import {
+  Command,
+  ComposerPill,
+  MenuItem,
+  Panel,
+  Plugin,
+  type ComposerPillRow,
+  type ComposerPillTone,
+  type PanelTab,
+} from "@opencode/plugin/gui"
+import { DeepSeekRpc, type FailoverStatus } from "./rpc"
+
+function formatClock(epochMs: number | null): string {
+  if (!epochMs) return "未知"
+  return new Date(epochMs).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" })
+}
+
+function formatWhen(epochMs: number | null): string {
+  if (!epochMs) return "未知"
+  const date = new Date(epochMs)
+  const time = date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" })
+  const today = new Date()
+  if (date.toDateString() === today.toDateString()) return time
+  return `${date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} ${time}`
+}
+
+function balanceText(status: FailoverStatus): string {
+  if (status.balance.cny === null) return status.balance.ok ? "未知" : "读取失败"
+  return `¥${status.balance.cny.toFixed(2)}`
+}
+
+function modeLabel(mode: FailoverStatus["mode"]): string {
+  switch (mode) {
+    case "handover":
+      return "接管中"
+    case "armed":
+      return "等待条件"
+    case "draining":
+      return "交还中"
+    case "disabled":
+      return "已禁用"
+    default:
+      return "空闲"
+  }
+}
+
+function modeColor(mode: FailoverStatus["mode"]): string {
+  switch (mode) {
+    case "handover":
+      return "#22c55e"
+    case "armed":
+      return "#f59e0b"
+    case "draining":
+      return "#f59e0b"
+    case "disabled":
+      return "#9ca3af"
+    default:
+      return "#6b7280"
+  }
+}
+
+export default Plugin.define({
+  setup(ctx) {
+    const [status, setStatus] = createSignal<FailoverStatus | null>(null)
+    const client = ctx.client.rpc(DeepSeekRpc)
+
+    async function refresh(): Promise<void> {
+      try {
+        setStatus((await client.status({})) as FailoverStatus)
+      } catch {
+        // RPC not registered yet or plugin disabled: keep the last data.
+      }
+    }
+
+    let unsubscribe: (() => void) | undefined
+    try {
+      unsubscribe = client.events.on("updated", (event: { data?: unknown }) => {
+        const payload = (event?.data ?? event) as FailoverStatus
+        if (payload && typeof payload === "object" && "mode" in payload) setStatus(payload)
+      })
+    } catch {
+      // Fall back to polling only.
+    }
+
+    const timer = setInterval(() => void refresh(), 20_000)
+    void refresh()
+
+    onCleanup(() => {
+      clearInterval(timer)
+      unsubscribe?.()
+    })
+
+    type PanelTarget = NonNullable<ReturnType<typeof ctx.sessions.current>>
+
+    function openPanelFor(target?: PanelTarget): void {
+      const session = target ?? ctx.sessions.current()
+      if (session) ctx.layout.open(`${ctx.id}:deepseek`, session)
+    }
+
+    function openPanel(): void {
+      openPanelFor()
+    }
+
+    const deepseekTab: PanelTab = { id: "deepseek", title: "DeepSeek 闲时" }
+
+    ctx.add(Command, (): Command => ({
+      id: "deepseek",
+      title: "打开 DeepSeek 闲时接管面板",
+      description: "deepseek-failover",
+      run: openPanel,
+    }))
+
+    ctx.add(MenuItem, (): MenuItem => {
+      const current = status()
+      return {
+        menu: "session.panel",
+        id: "deepseek",
+        title: "DeepSeek 闲时接管",
+        description: !current
+          ? "尚未获取状态"
+          : current.mode === "handover"
+            ? `接管中 · ${current.sessions.length} 个会话`
+            : `${current.offPeak ? "闲时" : "峰时"} · ${balanceText(current)}`,
+        run: openPanel,
+      }
+    })
+
+    ctx.add(Panel, {
+      id: "deepseek",
+      region: "side",
+      width: "narrow",
+      list: (input) => (input.open.includes("deepseek") ? [deepseekTab] : []),
+      render: () => (
+        <div style={{ padding: "12px", "font-size": "13px", "line-height": 1.6 }}>
+          {/* ---------------------------------------------------------- 状态 */}
+          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
+            <strong>DeepSeek 闲时接管</strong>
+            <span
+              style={{
+                "font-size": "11px",
+                padding: "2px 8px",
+                "border-radius": "999px",
+                background: "rgba(127,127,127,.14)",
+                color: status() ? modeColor(status()!.mode) : "#9ca3af",
+              }}
+            >
+              {status() ? modeLabel(status()!.mode) : "加载中"}
+            </span>
+          </div>
+
+          <div style={{ "margin-top": "8px", color: "#9ca3af", "font-size": "12px" }}>
+            {status()?.reason ?? "正在读取状态…"}
+          </div>
+
+          {/* ---------------------------------------------------------- 时间 */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>DeepSeek 计费</span>
+              <span style={{ color: status()?.offPeak ? "#22c55e" : "#f59e0b", "font-weight": 600 }}>
+                {status() ? (status()!.offPeak ? "闲时（半价）" : "峰时（原价）") : "—"}
+              </span>
+            </div>
+            <div style={{ display: "flex", "justify-content": "space-between", color: "#9ca3af", "font-size": "12px" }}>
+              <span>当前时间</span>
+              <span>{status()?.localTime ?? "—"}</span>
+            </div>
+            <div style={{ display: "flex", "justify-content": "space-between", color: "#9ca3af", "font-size": "12px" }}>
+              <span>下次切换</span>
+              <span>
+                {status() ? `${formatWhen(status()!.nextChangeAt)} → ${status()!.offPeak ? "峰时" : "闲时"}` : "—"}
+              </span>
+            </div>
+          </div>
+
+          {/* ---------------------------------------------------------- 余额 */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>DeepSeek 余额</span>
+              <span
+                style={{
+                  color: status()?.balance.warn ? "#f59e0b" : "#22c55e",
+                  "font-weight": 600,
+                }}
+              >
+                {status() ? balanceText(status()!) : "—"}
+              </span>
+            </div>
+            {status()?.balance.warn ? (
+              <div style={{ color: "#f59e0b", "font-size": "12px", "margin-top": "4px" }}>
+                已低于预警线 {status()!.balanceWarnCny} 元；只是提醒，不影响接管。
+              </div>
+            ) : null}
+            {status() && !status()!.balance.ok ? (
+              <div style={{ color: "#ef4444", "font-size": "12px", "margin-top": "4px" }}>
+                余额读取失败：{status()!.balance.error ?? "未知原因"}
+              </div>
+            ) : null}
+            <div style={{ color: "#9ca3af", "font-size": "12px" }}>
+              上次查询 {status()?.balance.at ? formatClock(status()!.balance.at) : "—"} · 每 10 分钟刷新
+            </div>
+          </div>
+
+          {/* ---------------------------------------------------------- MiniMax */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>MiniMax 状态</span>
+              <span style={{ color: status()?.watchdog.paused ? "#ef4444" : "#22c55e", "font-weight": 600 }}>
+                {status() ? (status()!.watchdog.paused ? "额度不足（已暂停）" : "正常") : "—"}
+              </span>
+            </div>
+            {status()?.watchdog.pauseCause ? (
+              <div style={{ color: "#9ca3af", "font-size": "12px" }}>
+                原因 {status()!.watchdog.pauseCause}
+                {status()!.watchdog.pausedWindow ? ` · ${status()!.watchdog.pausedWindow} 窗口` : ""}
+              </div>
+            ) : null}
+            {status() && !status()!.watchdog.fresh ? (
+              <div style={{ color: "#f59e0b", "font-size": "12px", "margin-top": "4px" }}>
+                未收到 watchdog 的最新状态（{status()!.companion.installed ? "可能已停止心跳" : "watchdog 未安装"}）
+              </div>
+            ) : null}
+          </div>
+
+          {/* ---------------------------------------------------------- 接管会话 */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>接管会话</span>
+              <span style={{ color: "#9ca3af", "font-size": "12px" }}>
+                {status()?.sessions.length ?? 0} 个 · {status()?.targetModel ?? "—"}
+              </span>
+            </div>
+            {(status()?.sessions.length ?? 0) === 0 ? (
+              <div style={{ color: "#9ca3af", "font-size": "12px", "margin-top": "4px" }}>当前没有接管中的会话。</div>
+            ) : (
+              <div style={{ "margin-top": "6px", display: "grid", gap: "6px" }}>
+                {status()!.sessions.map((session) => (
+                  <div
+                    style={{
+                      padding: "6px 8px",
+                      "border-radius": "8px",
+                      background: "rgba(127,127,127,.1)",
+                      "font-size": "12px",
+                    }}
+                  >
+                    <div style={{ display: "flex", "justify-content": "space-between", gap: "8px" }}>
+                      <span style={{ overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                        {session.title ?? session.sessionID.slice(0, 16)}
+                      </span>
+                      <span style={{ color: session.busy ? "#22c55e" : "#9ca3af", "flex-shrink": 0 }}>
+                        {session.busy ? "运行中" : "空闲"}
+                      </span>
+                    </div>
+                    <div style={{ color: "#9ca3af" }}>
+                      {session.currentModel ?? "?"}
+                      {session.originalModel ? ` ← ${session.originalModel}` : ""}
+                      {session.promptedAt ? ` · ${formatClock(session.promptedAt)} 已续跑` : " · 待续跑"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* ---------------------------------------------------------- 配合 */}
+          <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
+            <div style={{ display: "flex", "justify-content": "space-between" }}>
+              <span>与 watchdog 配合</span>
+              <span style={{ color: status()?.companion.enabled ? "#22c55e" : "#f59e0b", "font-weight": 600 }}>
+                {status() ? (status()!.companion.enabled ? "已启用" : "未启用") : "—"}
+              </span>
+            </div>
+            {status()?.companion.note ? (
+              <div style={{ color: "#9ca3af", "font-size": "12px" }}>{status()!.companion.note}</div>
+            ) : null}
+          </div>
+        </div>
+      ),
+    })
+
+    ctx.add(ComposerPill, {
+      id: "deepseek",
+      order: 1,
+      show: (input) => {
+        const current = status()
+        if (!current || current.mode === "disabled") return undefined
+        const handover = current.mode === "handover"
+        const warn = current.balance.warn
+        const tone: ComposerPillTone = handover ? "success" : warn ? "warning" : current.offPeak ? "success" : "warning"
+        const rows: ComposerPillRow[] = []
+
+        rows.push({
+          id: "offpeak",
+          label: current.offPeak ? "🌙 DeepSeek 闲时（半价）" : "☀ DeepSeek 峰时（原价）",
+          detail: `${formatWhen(current.nextChangeAt)} 切换`,
+          tone: current.offPeak ? "success" : "warning",
+        })
+        rows.push({
+          id: "balance",
+          label: `DeepSeek 余额 ${balanceText(current)}`,
+          detail: warn ? `低于预警线 ${current.balanceWarnCny} 元` : "点击查看详情",
+          tone: warn ? "warning" : "success",
+        })
+        if (current.watchdog.paused) {
+          rows.push({
+            id: "minimax",
+            label: "MiniMax 额度不足（已暂停）",
+            detail: current.watchdog.pausedWindow ? `${current.watchdog.pausedWindow} 窗口` : undefined,
+            tone: "danger",
+          })
+        }
+        if (handover) {
+          for (const session of current.sessions) {
+            rows.push({
+              id: `session-${session.sessionID}`,
+              label: `${session.busy ? "运行中" : "空闲"} · ${session.title ?? session.sessionID.slice(0, 14)}`,
+              detail: session.originalModel ? `原模型 ${session.originalModel}` : undefined,
+              tone: "success",
+            })
+          }
+        } else if (current.mode === "armed") {
+          rows.push({
+            id: "armed",
+            label: "等待接管条件",
+            detail: current.reason,
+            tone: "warning",
+          })
+        }
+        rows.push({
+          id: "open",
+          label: "打开 DeepSeek 闲时面板",
+          icon: "sidebar",
+          run: () => openPanelFor(input.session),
+        })
+
+        const label = handover
+          ? `⇄ 接管中 ${current.sessions.length}`
+          : `🌙 ${current.offPeak ? "闲时" : "峰时"} ${balanceText(current)}`
+        const title = handover
+          ? `MiniMax 额度不足，${current.sessions.length} 个会话已切到 ${current.targetModel} 继续执行（DeepSeek 闲时半价）。${
+              current.offPeak ? "闲时结束或 MiniMax 恢复时自动交还。" : ""
+            }`
+          : current.watchdog.paused && !current.offPeak
+            ? `MiniMax 额度不足，但当前是 DeepSeek 峰时（原价），因此没有接管。下一次闲时 ${formatWhen(current.nextChangeAt)} 开始。`
+            : `DeepSeek ${current.offPeak ? "闲时半价" : "峰时原价"}，余额 ${balanceText(current)}。点击查看详情`
+
+        return {
+          label,
+          tone,
+          title,
+          rows,
+          run: () => openPanelFor(input.session),
+        }
+      },
+    })
+  },
+})
