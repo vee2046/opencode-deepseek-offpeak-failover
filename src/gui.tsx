@@ -55,8 +55,9 @@ function usageText(status: FailoverStatus): string | null {
 function usageShort(status: FailoverStatus): string | null {
   const usage = status.todayUsage
   if (!usage || !usage.ok) return null
-  const usd = usage.costUsd < 0.1 ? usage.costUsd.toFixed(4) : usage.costUsd.toFixed(2)
-  return `$${usd}`
+  const cny = typeof usage.costCny === "number" ? usage.costCny : usage.costUsd * (usage.usdToCny ?? 7.2)
+  const amount = cny < 0.01 ? cny.toFixed(4) : cny.toFixed(2)
+  return `¥${amount}`
 }
 
 function modeLabel(mode: FailoverStatus["mode"]): string {
