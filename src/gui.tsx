@@ -51,6 +51,14 @@ function usageText(status: FailoverStatus): string | null {
   return `$${usd} · ¥${usage.costCny.toFixed(2)}`
 }
 
+/** Short form of today's spend for the composer pill. */
+function usageShort(status: FailoverStatus): string | null {
+  const usage = status.todayUsage
+  if (!usage || !usage.ok) return null
+  const usd = usage.costUsd < 0.1 ? usage.costUsd.toFixed(4) : usage.costUsd.toFixed(2)
+  return `$${usd}`
+}
+
 function modeLabel(mode: FailoverStatus["mode"]): string {
   switch (mode) {
     case "handover":
@@ -412,7 +420,12 @@ export default Plugin.define({
         if (!current || current.mode === "disabled") return undefined
         const handover = current.mode === "handover"
         const warn = current.balance.warn
-        const tone: ComposerPillTone = handover ? "success" : warn ? "warning" : current.offPeak ? "success" : "warning"
+        const peak = !current.offPeak
+        // DeepSeek peak hours cost double, so working then always carries a
+        // warning mark on the pill.
+        const tone: ComposerPillTone = peak || warn ? "warning" : "success"
+        const spend = usageShort(current)
+        const spendSuffix = spend ? ` · 今日 ${spend}` : ""
         const rows: ComposerPillRow[] = []
 
         rows.push({
@@ -483,19 +496,19 @@ export default Plugin.define({
         })
 
         const label = !current.handoverEnabled
-          ? "🌙 接管已关"
+          ? `🌙 接管已关${spendSuffix}`
           : handover
-            ? `⇄ 接管中 ${current.sessions.length}`
-            : `🌙 ${current.offPeak ? "闲时" : "峰时"} ${balanceText(current)}`
+            ? `${peak ? "⚠ " : ""}⇄ 接管中 ${current.sessions.length}${spendSuffix}`
+            : `${peak ? "⚠ " : "🌙 "}${peak ? "峰时" : "闲时"} ${balanceText(current)}${spendSuffix}`
         const title = !current.handoverEnabled
           ? "已关闭接管：不切换、不驱动任何会话。点击可重新开启。"
           : handover
-          ? `MiniMax 额度不足，${current.sessions.length} 个会话已切到 ${current.targetModel} 继续执行（DeepSeek 闲时半价）。${
+          ? `MiniMax 额度不足，${current.sessions.length} 个会话已切到 ${current.targetModel} 继续执行（DeepSeek ${current.offPeak ? "闲时半价" : "峰时原价，已开启峰时接管"}）。${
               current.offPeak ? "闲时结束或 MiniMax 恢复时自动交还。" : ""
             }`
           : current.watchdog.paused && !current.offPeak
             ? `MiniMax 额度不足，但当前是 DeepSeek 峰时（原价），因此没有接管。下一次闲时 ${formatWhen(current.nextChangeAt)} 开始；也可在面板/胶囊开启「峰时接管」。`
-            : `DeepSeek ${current.offPeak ? "闲时半价" : "峰时原价"}，余额 ${balanceText(current)}。点击查看详情`
+            : `DeepSeek ${current.offPeak ? "闲时半价" : "峰时原价"}，余额 ${balanceText(current)}${spend ? `，今日已用 ${spend}` : ""}。点击查看详情`
 
         return {
           label,
