@@ -182,10 +182,10 @@ export default Plugin.define({
     ctx.add(Panel, {
       id: "deepseek",
       region: "side",
-      width: "narrow",
+      width: 460,
       list: (input) => (input.open.includes("deepseek") ? [deepseekTab] : []),
       render: () => (
-        <div style={{ padding: "12px", "font-size": "13px", "line-height": 1.6 }}>
+        <div style={{ padding: "12px", "font-size": "13px", "line-height": 1.6, height: "100%", "overflow-y": "auto", "box-sizing": "border-box" }}>
           {/* ---------------------------------------------------------- 状态 */}
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
             <strong>DeepSeek 闲时接管</strong>
