@@ -23,6 +23,8 @@ export type WatchdogSnapshot = {
   /** 因额度被中断、尚未续跑的会话 */
   stoppedSessionIDs: string[]
   resumeQueue: string[]
+  /** 任务队列派发时切到 DeepSeek 的会话及其原模型 */
+  queueSessions?: Array<{ sessionID: string; originalModel: { providerID: string; id: string } | null }>
   heartbeatAt: number
   updatedAt: number
 }
@@ -40,6 +42,8 @@ export type HandoverFile = {
   /** 租约：本插件每轮刷新，过期后 watchdog 视为接管已失效 */
   expiresAt: number
   reason: string
+  /** 接管目标模型（watchdog 在闲时接管期间据此切换任务队列的目标会话） */
+  targetModel?: { providerID: string; id: string } | null
 }
 
 export const INACTIVE_HANDOVER: HandoverFile = { active: false, sessions: [], enteredAt: null, expiresAt: 0, reason: "idle" }

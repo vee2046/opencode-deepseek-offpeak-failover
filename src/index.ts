@@ -314,8 +314,9 @@ export default Plugin.define({
     // ------------------------------------------------------------------
     // 握手文件
     // ------------------------------------------------------------------
-    async function publishHandover(reason: string): Promise<void> {
-      if (state.mode !== "handover" || state.sessions.length === 0) {
+    async function publishHandover(reason: string, allowQueue = false): Promise<void> {
+      const active = state.mode === "handover" && state.sessions.length > 0
+      if (!active && !allowQueue) {
         await writeHandover({ ...INACTIVE_HANDOVER, reason })
         return
       }
@@ -328,6 +329,7 @@ export default Plugin.define({
         })),
         enteredAt: state.enteredAt ?? Date.now(),
         expiresAt: Date.now() + options.handoverLeaseMs,
+        targetModel: target ? { providerID: target.providerID, id: target.id } : null,
         reason,
       }
       await writeHandover(file)
@@ -360,7 +362,14 @@ export default Plugin.define({
     // ------------------------------------------------------------------
     async function beginHandover(view: WatchdogView): Promise<void> {
       const snapshot = view.snapshot
-      const targets = unique([...(snapshot?.stoppedSessionIDs ?? []), ...(snapshot?.resumeQueue ?? [])])
+      const queueOriginals = new Map<string, { providerID: string; id: string } | null>(
+        (snapshot?.queueSessions ?? []).map((entry) => [entry.sessionID, entry.originalModel ?? null] as const),
+      )
+      const targets = unique([
+        ...(snapshot?.stoppedSessionIDs ?? []),
+        ...(snapshot?.resumeQueue ?? []),
+        ...(snapshot?.queueSessions ?? []).map((entry) => entry.sessionID),
+      ])
       if (!target || targets.length === 0) {
         state.mode = "armed"
         state.reason = targets.length === 0 ? "MiniMax 已暂停，但没有需要接管的会话" : "目标模型配置无效"
@@ -378,7 +387,14 @@ export default Plugin.define({
         const currentString = modelString(current)
         if (currentString === targetString) {
           // 上一次接管残留：模型已经在目标上，只补记录
-          entries.push({ sessionID, title: info.title, originalModel: null, handoverAt: Date.now() })
+          const queued = queueOriginals.has(sessionID)
+          entries.push({
+            sessionID,
+            title: info.title,
+            originalModel: queued ? (queueOriginals.get(sessionID) ?? null) : null,
+            handoverAt: Date.now(),
+            ...(queued ? { promptedAt: Date.now() } : {}),
+          })
           continue
         }
         if (!current?.providerID || !current?.id) {
@@ -395,8 +411,9 @@ export default Plugin.define({
           entries.push({
             sessionID,
             title: info.title,
-            originalModel: { providerID: current.providerID, id: current.id },
+            originalModel: queueOriginals.get(sessionID) ?? { providerID: current.providerID, id: current.id },
             handoverAt: Date.now(),
+            ...(queueOriginals.has(sessionID) ? { promptedAt: Date.now() } : {}),
           })
           log(`handover ${sessionID}: ${currentString} -> ${targetString}${options.dryRun ? " (dry run)" : ""}`)
         } catch (error) {
@@ -415,13 +432,32 @@ export default Plugin.define({
 
     async function reconcile(view: WatchdogView): Promise<void> {
       const snapshot = view.snapshot
-      const targets = unique([...(snapshot?.stoppedSessionIDs ?? []), ...(snapshot?.resumeQueue ?? [])])
+      const queueOriginals = new Map<string, { providerID: string; id: string } | null>(
+        (snapshot?.queueSessions ?? []).map((entry) => [entry.sessionID, entry.originalModel ?? null] as const),
+      )
+      const targets = unique([
+        ...(snapshot?.stoppedSessionIDs ?? []),
+        ...(snapshot?.resumeQueue ?? []),
+        ...(snapshot?.queueSessions ?? []).map((entry) => entry.sessionID),
+      ])
       const known = new Set(state.sessions.map((entry) => entry.sessionID))
       for (const sessionID of targets) {
         if (known.has(sessionID) || !target) continue
         const info = await sessionInfo(sessionID)
         if (!info?.model?.providerID || !info.model.id) continue
-        if (modelString(info.model) === targetString) continue
+        if (modelString(info.model) === targetString) {
+          if (queueOriginals.has(sessionID)) {
+            state.sessions.push({
+              sessionID,
+              title: info.title,
+              originalModel: queueOriginals.get(sessionID) ?? null,
+              handoverAt: Date.now(),
+              promptedAt: Date.now(),
+            })
+            log(`handover (queued) ${sessionID} -> ${targetString}`)
+          }
+          continue
+        }
         try {
           if (!options.dryRun) {
             await ctx.session.switchModel({
@@ -432,8 +468,9 @@ export default Plugin.define({
           state.sessions.push({
             sessionID,
             title: info.title,
-            originalModel: { providerID: info.model.providerID, id: info.model.id },
+            originalModel: queueOriginals.get(sessionID) ?? { providerID: info.model.providerID, id: info.model.id },
             handoverAt: Date.now(),
+            ...(queueOriginals.has(sessionID) ? { promptedAt: Date.now() } : {}),
           })
           log(`handover (late) ${sessionID} -> ${targetString}`)
         } catch (error) {
@@ -686,7 +723,9 @@ export default Plugin.define({
         await drain("退出接管")
       }
 
-      await publishHandover(state.reason)
+      const queueReady =
+        view.paused && off.offPeak && state.handoverEnabled !== false && companion.enabled !== false && target !== undefined
+      await publishHandover(state.reason, queueReady)
       await persist()
       if (rpcRegistration) {
         void rpcRegistration.events.emit("updated", await buildStatus()).catch((error) => {
