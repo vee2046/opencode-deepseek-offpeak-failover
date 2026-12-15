@@ -96,6 +96,17 @@ export default Plugin.define({
 
     // Runtime takeover switch. It is persisted by the server (storage key
     // "switch"), so it survives restarts and applies on dormant instances too.
+    async function toggleAllowPeak(): Promise<void> {
+      const current = status()
+      if (!current) return
+      try {
+        await client.setAllowPeak({ enabled: !current.allowPeak })
+      } catch {
+        // Keep the old state; refresh below shows the truth.
+      }
+      await refresh()
+    }
+
     async function toggleHandover(): Promise<void> {
       const current = status()
       if (!current) return
@@ -218,6 +229,28 @@ export default Plugin.define({
               已关闭：不切换、不驱动任何会话。已接管的会话会立即切回原模型。
             </div>
           ) : null}
+          <div style={{ display: "flex", "align-items": "center", gap: "8px", "justify-content": "space-between", "margin-top": "10px" }}>
+            <span>峰时接管</span>
+            <button
+              onClick={() => void toggleAllowPeak()}
+              style={{
+                "font-size": "12px",
+                padding: "3px 10px",
+                "border-radius": "999px",
+                border: "1px solid rgba(127,127,127,.3)",
+                background: status()?.allowPeak ? "rgba(245,158,11,.16)" : "rgba(127,127,127,.14)",
+                color: status()?.allowPeak ? "#f59e0b" : "#9ca3af",
+                cursor: "pointer",
+              }}
+            >
+              {status() ? (status()!.allowPeak ? "已开启 · 点击关闭" : "仅闲时接管（默认）· 点击开启") : "—"}
+            </button>
+          </div>
+          <div style={{ color: "#9ca3af", "font-size": "12px", "margin-top": "4px" }}>
+            {status()?.allowPeak
+              ? "已开启：非闲时（峰时原价）也会自动接管。"
+              : "默认关闭：只在 DeepSeek 闲时（半价）自动接管。"}
+          </div>
 
           {/* ---------------------------------------------------------- 时间 */}
           <div style={{ "margin-top": "12px", "border-top": "1px solid rgba(127,127,127,.18)", "padding-top": "10px" }}>
@@ -396,6 +429,13 @@ export default Plugin.define({
           run: () => void toggleHandover(),
         })
         rows.push({
+          id: "peak",
+          label: current.allowPeak ? "峰时接管：开" : "峰时接管：关（仅闲时）",
+          detail: current.allowPeak ? "点击关闭（恢复仅闲时接管）" : "点击开启（非闲时也接管）",
+          tone: current.allowPeak ? "warning" : "success",
+          run: () => void toggleAllowPeak(),
+        })
+        rows.push({
           id: "balance",
           label: `DeepSeek 余额 ${balanceText(current)}`,
           detail: warn ? `低于预警线 ${current.balanceWarnCny} 元` : "点击查看详情",
@@ -454,7 +494,7 @@ export default Plugin.define({
               current.offPeak ? "闲时结束或 MiniMax 恢复时自动交还。" : ""
             }`
           : current.watchdog.paused && !current.offPeak
-            ? `MiniMax 额度不足，但当前是 DeepSeek 峰时（原价），因此没有接管。下一次闲时 ${formatWhen(current.nextChangeAt)} 开始。`
+            ? `MiniMax 额度不足，但当前是 DeepSeek 峰时（原价），因此没有接管。下一次闲时 ${formatWhen(current.nextChangeAt)} 开始；也可在面板/胶囊开启「峰时接管」。`
             : `DeepSeek ${current.offPeak ? "闲时半价" : "峰时原价"}，余额 ${balanceText(current)}。点击查看详情`
 
         return {

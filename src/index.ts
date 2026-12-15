@@ -113,6 +113,8 @@ type State = {
   manualDisabled?: boolean
   /** Runtime takeover switch. Undefined means "never set" and falls back to !manualDisabled. */
   handoverEnabled?: boolean
+  /** Take over even outside the DeepSeek off-peak windows (default false). */
+  allowPeak?: boolean
   switchAppliedAt?: number
   lastError?: string
   lastBalance?: BalanceInfo
@@ -210,9 +212,13 @@ export default Plugin.define({
     // The switch lives in its own key so a standby instance (or a command served
     // by one) can flip it without racing the owner's whole state write. The owner
     // picks it up on its next tick.
-    async function readSwitch(): Promise<{ handoverEnabled: boolean; at: number } | undefined> {
+    async function readSwitch(): Promise<
+      { handoverEnabled: boolean; allowPeak?: boolean; at: number } | undefined
+    > {
       try {
-        return (await ctx.storage.get(SWITCH_KEY)) as { handoverEnabled: boolean; at: number } | undefined
+        return (await ctx.storage.get(SWITCH_KEY)) as
+          | { handoverEnabled: boolean; allowPeak?: boolean; at: number }
+          | undefined
       } catch {
         return undefined
       }
@@ -220,9 +226,25 @@ export default Plugin.define({
 
     async function writeSwitch(enabled: boolean): Promise<void> {
       try {
-        await ctx.storage.set(SWITCH_KEY, { handoverEnabled: enabled, at: Date.now() })
+        const prev = await readSwitch()
+        await ctx.storage.set(SWITCH_KEY, {
+          handoverEnabled: enabled,
+          ...(prev && typeof prev.allowPeak === "boolean" ? { allowPeak: prev.allowPeak } : {}),
+          at: Date.now(),
+        })
       } catch (error) {
         log(`switch write failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    async function writeAllowPeak(enabled: boolean): Promise<void> {
+      try {
+        const prev = await readSwitch()
+        const handoverEnabled =
+          typeof prev?.handoverEnabled === "boolean" ? prev.handoverEnabled : state.handoverEnabled !== false
+        await ctx.storage.set(SWITCH_KEY, { handoverEnabled, allowPeak: enabled, at: Date.now() })
+      } catch (error) {
+        log(`peak switch write failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -647,14 +669,27 @@ export default Plugin.define({
       const now = Date.now()
 
       const switchState = await readSwitch()
-      if (switchState && typeof switchState.handoverEnabled === "boolean" && switchState.at > (state.switchAppliedAt ?? 0)) {
-        if (state.handoverEnabled !== switchState.handoverEnabled) {
-          log(`handover switch -> ${switchState.handoverEnabled ? "on" : "off"}`)
+      if (
+        switchState &&
+        switchState.at > (state.switchAppliedAt ?? 0) &&
+        (typeof switchState.handoverEnabled === "boolean" || typeof switchState.allowPeak === "boolean")
+      ) {
+        if (typeof switchState.handoverEnabled === "boolean") {
+          if (state.handoverEnabled !== switchState.handoverEnabled) {
+            log(`handover switch -> ${switchState.handoverEnabled ? "on" : "off"}`)
+          }
+          state.handoverEnabled = switchState.handoverEnabled
         }
-        state.handoverEnabled = switchState.handoverEnabled
+        if (typeof switchState.allowPeak === "boolean") {
+          if (state.allowPeak !== switchState.allowPeak) {
+            log(`peak handover switch -> ${switchState.allowPeak ? "on" : "off"}`)
+          }
+          state.allowPeak = switchState.allowPeak
+        }
         state.switchAppliedAt = switchState.at
       }
       if (typeof state.handoverEnabled !== "boolean") state.handoverEnabled = state.manualDisabled !== true
+      if (typeof state.allowPeak !== "boolean") state.allowPeak = false
 
       const off = computeOffPeak(now, { peakWindows: options.peakWindows, holidayDates: options.holidayDates })
       state.lastOffPeak = off
@@ -702,10 +737,10 @@ export default Plugin.define({
         )
         state.mode = "idle"
         state.reason = view.fresh ? "MiniMax 正常，无需接管" : "未收到 watchdog 状态（确认 watchdog 已安装并运行）"
-      } else if (!off.offPeak) {
+      } else if (!off.offPeak && state.allowPeak !== true) {
         await drain(`DeepSeek 已进入${off.reason}，停止接管`)
         state.mode = "armed"
-        state.reason = `MiniMax 额度不足，等待 DeepSeek 闲时（当前 ${off.reason}）`
+        state.reason = `MiniMax 额度不足，等待 DeepSeek 闲时（当前 ${off.reason}；可在面板开启峰时接管）`
       } else if (companion.enabled === false) {
         await drain("watchdog 未安装，无法确认接管状态")
         state.mode = "armed"
@@ -714,7 +749,9 @@ export default Plugin.define({
         if (state.sessions.length === 0) await beginHandover(view)
         else await reconcile(view)
         if (state.mode === "handover") {
-          state.reason = `DeepSeek 闲时接管中（${off.reason}）`
+          state.reason = off.offPeak
+            ? `DeepSeek 闲时接管中（${off.reason}）`
+            : "DeepSeek 峰时接管中（已开启峰时接管）"
           await driveQueue()
         }
       }
@@ -724,7 +761,11 @@ export default Plugin.define({
       }
 
       const queueReady =
-        view.paused && off.offPeak && state.handoverEnabled !== false && companion.enabled !== false && target !== undefined
+        view.paused &&
+        (off.offPeak || state.allowPeak === true) &&
+        state.handoverEnabled !== false &&
+        companion.enabled !== false &&
+        target !== undefined
       await publishHandover(state.reason, queueReady)
       await persist()
       if (rpcRegistration) {
@@ -767,10 +808,17 @@ export default Plugin.define({
           : typeof view.handoverEnabled === "boolean"
             ? view.handoverEnabled
             : view.manualDisabled !== true
+      const allowPeak =
+        typeof persistedSwitch?.allowPeak === "boolean"
+          ? persistedSwitch.allowPeak
+          : typeof view.allowPeak === "boolean"
+            ? view.allowPeak
+            : false
       return {
         mode: view.mode,
         reason: view.reason,
         handoverEnabled,
+        allowPeak,
         offPeak: off.offPeak,
         offPeakReason: off.reason,
         localTime: off.localTime,
@@ -822,6 +870,7 @@ export default Plugin.define({
       const lines: string[] = []
       lines.push(`DeepSeek 闲时接管：${status.mode} — ${status.reason}`)
       lines.push(`接管开关：${status.handoverEnabled ? "开" : "关（不干预会话）"}`)
+      lines.push(`峰时接管：${status.allowPeak ? "开（非闲时也自动接管）" : "关（仅闲时接管）"}`)
       lines.push(`当前时间 ${status.localTime}，${status.offPeak ? "闲时（半价）" : "峰时"},下一次切换 ${formatWhen(status.nextChangeAt)}`)
       if (status.mode === "handover") {
         lines.push(`接管模型：${status.targetModel}，会话 ${status.sessions.length} 个`)
@@ -849,6 +898,12 @@ export default Plugin.define({
             const enabled = Boolean((input as { enabled?: unknown }).enabled)
             await writeSwitch(enabled)
             log(`handover switch set to ${enabled ? "on" : "off"} via rpc`)
+            return { enabled }
+          },
+          setAllowPeak: async (input) => {
+            const enabled = Boolean((input as { enabled?: unknown }).enabled)
+            await writeAllowPeak(enabled)
+            log(`peak handover switch set to ${enabled ? "on" : "off"} via rpc`)
             return { enabled }
           },
         })

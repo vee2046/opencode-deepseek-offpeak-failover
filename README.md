@@ -88,6 +88,7 @@ npm run build
 |---|---|---|
 | `enabled` | `true` | 静态总开关；`false` 时只显示状态，从不接管 |
 | `handoverEnabled` | `true` | 动态接管开关的初始值；运行时可从胶囊/面板/命令切换 |
+| `allowPeak` | `false` | 峰时接管开关：`false` 时只在 DeepSeek 闲时接管；设为 `true` 后非闲时（峰时原价）也会自动接管。运行时可在面板/胶囊切换，状态同样存在 `switch` 键 |
 | `targetModel` | `"deepseek/deepseek-flash"` | 接管时使用的模型（`provider/modelID`） |
 | `integrationID` | `"deepseek"` | 读取凭据的 integration id |
 | `pollMs` | `20000` | 轮询间隔（毫秒） |
@@ -124,6 +125,14 @@ npm run build
 关闭后插件**完全不干预会话**：不切换模型、不发「继续」、不打断任务。如果关闭时正处在接管中，会先把正在跑的会话**中断**、切回原 MiniMax 模型、释放握手文件，然后交还给 watchdog——由于 MiniMax 此时仍然没额度，会话就回到「等待额度重置」的状态。
 
 开关状态存在插件存储里（`switch` 键），因此重启、热加载、以及任意一个插件实例执行命令都能生效，不会因为主实例覆写而丢失。默认值见 `handoverEnabled`（缺省为开）。
+
+### 峰时接管
+
+默认关闭：只有在 DeepSeek **闲时（半价）** 才会自动接管。开启后，即使处于峰时（原价）也会接管，适合「宁可贵一点也别停活」的场景。
+
+- 在侧栏面板的「峰时接管」按钮或胶囊里的「峰时接管」行切换；
+- 记住的是 `switch` 键里的 `allowPeak` 字段，跨实例/热加载/重启生效；
+- 开启时接管原因会显示「DeepSeek 峰时接管中（已开启峰时接管）」。
 
 ## 命令
 

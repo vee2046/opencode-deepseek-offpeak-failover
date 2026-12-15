@@ -15,6 +15,7 @@ const statusSchema = {
     mode: { type: "string", enum: ["disabled", "idle", "armed", "handover", "draining"] },
     reason: { type: "string" },
     handoverEnabled: { type: "boolean" },
+    allowPeak: { type: "boolean" },
     offPeak: { type: "boolean" },
     offPeakReason: { type: "string" },
     localTime: { type: "string" },
@@ -110,6 +111,7 @@ const statusSchema = {
     "mode",
     "reason",
     "handoverEnabled",
+    "allowPeak",
     "offPeak",
     "offPeakReason",
     "localTime",
@@ -147,6 +149,7 @@ export const DeepSeekRpc = Rpc.define({
   methods: {
     status: { input: emptyInput, output: statusSchema },
     setEnabled: { input: switchInput, output: switchOutput },
+    setAllowPeak: { input: switchInput, output: switchOutput },
   },
   events: {
     updated: { schema: statusSchema },
@@ -167,6 +170,8 @@ export type FailoverStatus = {
   reason: string
   /** Runtime takeover switch. When false the plugin leaves every session alone. */
   handoverEnabled: boolean
+  /** Allow taking over during DeepSeek peak hours too. Off by default. */
+  allowPeak: boolean
   offPeak: boolean
   offPeakReason: string
   localTime: string
